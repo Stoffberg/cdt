@@ -1,0 +1,340 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+CDT_DIR="$HOME/.cdt"
+CDT_STATE="$CDT_DIR/state"
+CDT_TUNNEL_LOG="$CDT_DIR/tunnel.log"
+CDT_APP_LOG="$CDT_DIR/app.log"
+CDT_CONFIG="$CDT_DIR/config"
+CF_CONFIG="$HOME/.cloudflared/config.yml"
+
+if [[ -f "$CDT_CONFIG" ]]; then
+    source "$CDT_CONFIG"
+fi
+
+HOSTNAME="${CDT_HOSTNAME:-}"
+TUNNEL_NAME="${CDT_TUNNEL_NAME:-}"
+
+read_state() {
+    TUNNEL_PID="" ; APP_PID="" ; PORT="" ; STARTED="" ; APP_CMD=""
+    [[ -f "$CDT_STATE" ]] && source "$CDT_STATE"
+}
+
+tunnel_alive() {
+    read_state
+    [[ -n "${TUNNEL_PID:-}" ]] && kill -0 "$TUNNEL_PID" 2>/dev/null
+}
+
+app_alive() {
+    read_state
+    [[ -n "${APP_PID:-}" ]] && kill -0 "$APP_PID" 2>/dev/null
+}
+
+inject_ingress() {
+    local port=$1
+    remove_ingress 2>/dev/null || true
+    awk -v host="$HOSTNAME" -v port="$port" '
+        /^ingress:/ {
+            print
+            print "  - hostname: " host
+            print "    service: http://localhost:" port
+            next
+        }
+        { print }
+    ' "$CF_CONFIG" > "$CF_CONFIG.tmp" && mv "$CF_CONFIG.tmp" "$CF_CONFIG"
+}
+
+remove_ingress() {
+    [[ -f "$CF_CONFIG" ]] || return 0
+    grep -q "$HOSTNAME" "$CF_CONFIG" 2>/dev/null || return 0
+    awk -v host="$HOSTNAME" '
+        /hostname:/ && index($0, host) { skip=1; next }
+        skip && /service:/ { skip=0; next }
+        { print }
+    ' "$CF_CONFIG" > "$CF_CONFIG.tmp" && mv "$CF_CONFIG.tmp" "$CF_CONFIG"
+}
+
+fmt_duration() {
+    local secs=$1
+    local days=$((secs / 86400))
+    local hours=$(( (secs % 86400) / 3600 ))
+    local mins=$(( (secs % 3600) / 60 ))
+    local out=""
+    [[ $days -gt 0 ]] && out="${days}d "
+    [[ $hours -gt 0 || $days -gt 0 ]] && out="${out}${hours}h "
+    out="${out}${mins}m"
+    echo "$out"
+}
+
+port_info() {
+    local port=$1
+    local line
+    line=$(lsof -iTCP:"$port" -sTCP:LISTEN -P -n 2>/dev/null | awk 'NR==2')
+    if [[ -n "$line" ]]; then
+        local name pid
+        name=$(echo "$line" | awk '{print $1}')
+        pid=$(echo "$line" | awk '{print $2}')
+        echo "$name (pid $pid)"
+    else
+        echo "nothing listening"
+    fi
+}
+
+cmd_start() {
+    local port="" app_cmd=""
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -p|--port) port="$2"; shift 2 ;;
+            --) shift; app_cmd="$*"; break ;;
+            *) port="$1"; shift ;;
+        esac
+    done
+
+    if [[ -z "$port" ]]; then
+        echo "Usage: cdt start -p <port> [-- <command>]"
+        exit 1
+    fi
+
+    if [[ -z "$HOSTNAME" || -z "$TUNNEL_NAME" ]]; then
+        echo "Error: not configured. Run 'cdt init' first."
+        exit 1
+    fi
+
+    if tunnel_alive; then
+        echo "Error: tunnel already running on port ${PORT:-?}."
+        echo "Run 'cdt stop' first or 'cdt status' for details."
+        exit 1
+    fi
+
+    rm -f "$CDT_STATE" "$CDT_TUNNEL_LOG" "$CDT_APP_LOG"
+
+    local app_pid=""
+    if [[ -n "$app_cmd" ]]; then
+        echo "Starting app: $app_cmd"
+        bash -c "$app_cmd" >> "$CDT_APP_LOG" 2>&1 &
+        app_pid=$!
+
+        echo -n "Waiting for port $port"
+        local ready=false
+        for i in {1..30}; do
+            echo -n "."
+            sleep 1
+            if lsof -iTCP:"$port" -sTCP:LISTEN -P -n >/dev/null 2>&1; then
+                ready=true
+                break
+            fi
+            if ! kill -0 "$app_pid" 2>/dev/null; then
+                echo ""
+                echo "Error: app exited before port $port was ready. Run 'cdt logs app' for details."
+                exit 1
+            fi
+        done
+        echo ""
+
+        if [[ "$ready" != "true" ]]; then
+            echo "Warning: port $port not ready after 30s (starting tunnel anyway)"
+        fi
+    fi
+
+    inject_ingress "$port"
+    cloudflared tunnel route dns "$TUNNEL_NAME" "$HOSTNAME" >/dev/null 2>&1 || true
+
+    cloudflared tunnel --no-autoupdate run "$TUNNEL_NAME" >> "$CDT_TUNNEL_LOG" 2>&1 &
+    local tunnel_pid=$!
+
+    echo -n "Starting tunnel"
+    for i in {1..10}; do
+        echo -n "."
+        sleep 1
+        if grep -q "Registered tunnel connection" "$CDT_TUNNEL_LOG" 2>/dev/null; then
+            break
+        fi
+    done
+    echo ""
+
+    if ! kill -0 "$tunnel_pid" 2>/dev/null; then
+        echo "Error: tunnel failed to start. Run 'cdt logs tunnel' for details."
+        remove_ingress
+        [[ -n "$app_pid" ]] && kill "$app_pid" 2>/dev/null
+        exit 1
+    fi
+
+    {
+        echo "TUNNEL_PID=$tunnel_pid"
+        echo "PORT=$port"
+        echo "STARTED=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+        [[ -n "$app_pid" ]] && echo "APP_PID=$app_pid"
+        [[ -n "$app_cmd" ]] && echo "APP_CMD='$app_cmd'"
+    } > "$CDT_STATE"
+
+    echo ""
+    echo "  https://$HOSTNAME → localhost:$port"
+    [[ -n "$app_pid" ]] && echo "  App running (pid $app_pid)"
+    echo ""
+}
+
+cmd_stop() {
+    read_state
+
+    local stopped_something=false
+
+    if [[ -n "${APP_PID:-}" ]] && kill -0 "$APP_PID" 2>/dev/null; then
+        kill "$APP_PID" 2>/dev/null || true
+        sleep 1
+        kill -9 "$APP_PID" 2>/dev/null || true
+        echo "App stopped (pid $APP_PID)"
+        stopped_something=true
+    fi
+
+    if [[ -n "${TUNNEL_PID:-}" ]] && kill -0 "$TUNNEL_PID" 2>/dev/null; then
+        kill "$TUNNEL_PID" 2>/dev/null || true
+        sleep 1
+        kill -9 "$TUNNEL_PID" 2>/dev/null || true
+        echo "Tunnel stopped (pid $TUNNEL_PID)"
+        stopped_something=true
+    fi
+
+    rm -f "$CDT_STATE"
+    remove_ingress 2>/dev/null || true
+
+    if [[ "$stopped_something" != "true" ]]; then
+        echo "Nothing running."
+    fi
+}
+
+cmd_status() {
+    if ! tunnel_alive && ! app_alive; then
+        echo "No tunnel running."
+        return
+    fi
+
+    read_state
+
+    local start_epoch now_epoch uptime
+    start_epoch=$(date -j -u -f "%Y-%m-%dT%H:%M:%SZ" "$STARTED" "+%s" 2>/dev/null || echo 0)
+    now_epoch=$(date -u "+%s")
+    uptime=$(fmt_duration $((now_epoch - start_epoch)))
+
+    local conns
+    conns=$(grep -c "Registered tunnel connection" "$CDT_TUNNEL_LOG" 2>/dev/null || echo 0)
+
+    echo ""
+    echo "  Tunnel active"
+    echo ""
+    echo "  URL:          https://$HOSTNAME"
+    echo "  Port:         $PORT"
+    echo "  Tunnel PID:   $TUNNEL_PID"
+    echo "  Uptime:       $uptime"
+    echo "  Connections:  $conns"
+    echo ""
+
+    if [[ -n "${APP_PID:-}" ]]; then
+        if kill -0 "$APP_PID" 2>/dev/null; then
+            echo "  App PID:      $APP_PID"
+            [[ -n "${APP_CMD:-}" ]] && echo "  App command:  $APP_CMD"
+        else
+            echo "  App:          exited (was pid $APP_PID)"
+        fi
+    else
+        echo "  Port $PORT:    $(port_info "$PORT")"
+    fi
+    echo ""
+}
+
+cmd_logs() {
+    local target="${1:-all}"
+
+    case "$target" in
+        tunnel)
+            if [[ ! -f "$CDT_TUNNEL_LOG" ]]; then
+                echo "No tunnel logs."
+                exit 1
+            fi
+            cat "$CDT_TUNNEL_LOG"
+            ;;
+        app)
+            if [[ ! -f "$CDT_APP_LOG" ]]; then
+                echo "No app logs. Was the app started with 'cdt start -p <port> -- <command>'?"
+                exit 1
+            fi
+            cat "$CDT_APP_LOG"
+            ;;
+        all)
+            if [[ -f "$CDT_APP_LOG" ]]; then
+                echo "=== APP ==="
+                cat "$CDT_APP_LOG"
+                echo ""
+            fi
+            if [[ -f "$CDT_TUNNEL_LOG" ]]; then
+                echo "=== TUNNEL ==="
+                cat "$CDT_TUNNEL_LOG"
+            fi
+            if [[ ! -f "$CDT_APP_LOG" && ! -f "$CDT_TUNNEL_LOG" ]]; then
+                echo "No logs found."
+                exit 1
+            fi
+            ;;
+        *)
+            echo "Usage: cdt logs [tunnel|app|all]"
+            exit 1
+            ;;
+    esac
+}
+
+cmd_init() {
+    echo -n "Hostname (e.g. tunnel.example.com): "
+    read -r hostname
+    echo -n "Cloudflare tunnel name: "
+    read -r tunnel_name
+
+    if [[ -z "$hostname" || -z "$tunnel_name" ]]; then
+        echo "Error: both values required."
+        exit 1
+    fi
+
+    mkdir -p "$CDT_DIR"
+    {
+        echo "CDT_HOSTNAME=$hostname"
+        echo "CDT_TUNNEL_NAME=$tunnel_name"
+    } > "$CDT_CONFIG"
+
+    echo "Saved to $CDT_CONFIG"
+}
+
+cmd_help() {
+    cat <<'HELP'
+cdt: Cloudflare Dev Tunnel
+
+Usage:
+  cdt init                            Configure hostname and tunnel name
+  cdt start -p <port>                 Tunnel only (app already running)
+  cdt start -p <port> -- <command>    Start app, wait for port, then tunnel
+  cdt stop                            Stop tunnel (and app if managed)
+  cdt status                          Tunnel and port info with uptime
+  cdt logs                            All logs (app + tunnel)
+  cdt logs tunnel                     Tunnel logs only
+  cdt logs app                        App logs only
+  cdt help                            This help
+
+Examples:
+  cdt init
+  cdt start -p 3000
+  cdt start -p 3000 -- npm run dev
+  cdt logs app | grep ERROR
+  cdt status
+  cdt stop
+HELP
+}
+
+mkdir -p "$CDT_DIR"
+
+case "${1:-help}" in
+    init)   cmd_init ;;
+    start)  shift; cmd_start "$@" ;;
+    stop)   cmd_stop ;;
+    status) cmd_status ;;
+    logs)   shift; cmd_logs "${1:-all}" ;;
+    help|--help|-h) cmd_help ;;
+    *)      echo "Unknown command: $1"; cmd_help; exit 1 ;;
+esac
